@@ -40,6 +40,7 @@ test('MuseBridge E2E: owner bind, stranger drop, private query/exec confirm, gro
     minReplyDelayMs: 5,
     maxReplyDelayMs: 15,
     outboxPollMs: 50,
+    debounceMs: 0,
   });
 
   await server.start();

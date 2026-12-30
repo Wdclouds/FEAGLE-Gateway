@@ -74,6 +74,21 @@ export class MuseStore {
         created_at TEXT NOT NULL
       );
     `);
+
+    this.ensureColumn('inbox_events', 'relay_pushed_at', 'TEXT');
+    this.ensureColumn('outbox_replies', 'relay_message_id', 'TEXT');
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_relay_msg
+      ON outbox_replies(relay_message_id)
+      WHERE relay_message_id IS NOT NULL;
+    `);
+  }
+
+  ensureColumn(table, column, definition) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   audit(level, category, { chatId = '', senderId = '', summary = '' } = {}) {
@@ -279,6 +294,41 @@ export class MuseStore {
       eventId: row.event_id,
       actionSummary: row.action_summary,
     };
+  }
+
+  listUnpushedInbox(limit = 20) {
+    const rows = this.db.prepare(`
+      SELECT * FROM inbox_events
+      WHERE status = 'pending' AND relay_pushed_at IS NULL
+      ORDER BY id ASC
+      LIMIT ?
+    `).all(limit);
+    return rows.map((r) => this.formatInboxRow(r));
+  }
+
+  markInboxRelayPushed(id) {
+    this.db.prepare('UPDATE inbox_events SET relay_pushed_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+  }
+
+  enqueueReplyIdempotent({ relayMessageId = null, chatId, chatType = 'private', replyToMessageId = null, text = '', imagePath = null }) {
+    if (relayMessageId) {
+      const existing = this.db.prepare('SELECT id FROM outbox_replies WHERE relay_message_id = ?').get(String(relayMessageId));
+      if (existing) return { id: existing.id, duplicate: true };
+    }
+    const res = this.db.prepare(`
+      INSERT INTO outbox_replies (relay_message_id, chat_id, chat_type, reply_to_message_id, text, image_path, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+    `).run(
+      relayMessageId ? String(relayMessageId) : null,
+      String(chatId),
+      chatType,
+      replyToMessageId ? String(replyToMessageId) : null,
+      String(text || ''),
+      imagePath ? String(imagePath) : null,
+      new Date().toISOString(),
+    );
+    return { id: Number(res.lastInsertRowid), duplicate: false };
   }
 
   enqueueReply({ chatId, chatType = 'private', replyToMessageId = null, text = '', imagePath = null }) {

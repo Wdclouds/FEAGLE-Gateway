@@ -3,11 +3,31 @@ import { execSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runSystemDiagnosis } from '../../apps/bridge/src/doctor.js';
+import { keyFingerprint, signRelayRequest } from '../../apps/muse-bridge/src/crypto.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const PROJECT_ROOT = resolve(__dirname, '../../');
 const STATE_FILE = resolve(PROJECT_ROOT, 'data/run/feagle-local.json');
+const RELAY_STATUS_FILE = resolve(PROJECT_ROOT, 'data/muse/relay-status.json');
+const MUSE_SECRETS_FILE = resolve(PROJECT_ROOT, 'data/muse/muse-secrets.json');
+
+function loadLocalEnv() {
+  const envPath = resolve(PROJECT_ROOT, '.env');
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq > 0) {
+      const k = t.slice(0, eq).trim();
+      const v = t.slice(eq + 1).trim();
+      if (!process.env[k]) process.env[k] = v;
+    }
+  }
+}
+
+loadLocalEnv();
 
 function checkNodeMinVersion(versionStr, minMajor = 22, minMinor = 5) {
   const m = String(versionStr || '').match(/v?(\d+)\.(\d+)\.(\d+)/);
@@ -84,11 +104,16 @@ async function main() {
       console.log(`  - ${mark} ${name.padEnd(20)} 端口 ${portStr} (${item.desc})`);
     };
 
+    const gatewayEnabled = process.env.GATEWAY_ENABLED !== 'false';
     formatSvc('Bridge Web 控制台', svcs.bridgeDashboard);
     formatSvc('Android WS 网关', svcs.androidWs);
     formatSvc('Bridge 出站队列', svcs.gatewayOutbound);
     formatSvc('Muse Bridge (OneBot)', svcs.hermesGateway);
-    formatSvc('Pi-Wx-Gateway', svcs.astrbot);
+    if (gatewayEnabled) {
+      formatSvc('Pi-Wx-Gateway', svcs.astrbot);
+    } else {
+      console.log('  - \x1b[36m[ SKIPPED ]\x1b[0m Pi-Wx-Gateway        端口 :6185    (已配置 GATEWAY_ENABLED=false，纯 Muse 模式)');
+    }
     console.log('');
 
     // 3. 托管进程状态
@@ -130,15 +155,62 @@ async function main() {
     }
     console.log('');
 
+    // 6. Muse 加密中转健康检查
+    console.log('\x1b[1m[6] Muse 加密中转健康检查 (Scheme B 零知识密文中转):\x1b[0m');
+    const relayUrl = String(process.env.MUSE_RELAY_URL || '').trim().replace(/\/+$/, '');
+    let secretsObj = null;
+    if (existsSync(MUSE_SECRETS_FILE)) {
+      try { secretsObj = JSON.parse(readFileSync(MUSE_SECRETS_FILE, 'utf8')); } catch {}
+    }
+    const e2eeFp = secretsObj?.e2eePsk ? keyFingerprint(secretsObj.e2eePsk) : '--';
+    const hmacFp = secretsObj?.relayHmacKey ? keyFingerprint(secretsObj.relayHmacKey) : '--';
+    console.log(`  - 密钥指纹 (前 8 位): E2EE_PSK=${e2eeFp} | RELAY_HMAC=${hmacFp}`);
+
+    let relayHealthy = true;
+    if (!relayUrl) {
+      console.log('  - 中转状态:         \x1b[33m未配置 MUSE_RELAY_URL（仅本机 127.0.0.1:6198 可用）\x1b[0m');
+    } else {
+      let localStatus = null;
+      if (existsSync(RELAY_STATUS_FILE)) {
+        try { localStatus = JSON.parse(readFileSync(RELAY_STATUS_FILE, 'utf8')); } catch {}
+      }
+      try {
+        const pathWithQuery = '/relay/health';
+        const sig = secretsObj?.relayHmacKey
+          ? signRelayRequest({ hmacKeyHex: secretsObj.relayHmacKey, method: 'GET', pathWithQuery })
+          : null;
+        const headers = sig ? {
+          'X-Relay-Timestamp': sig.timestamp,
+          'X-Relay-Client': 'local',
+          'X-Relay-Signature': sig.signature,
+        } : {};
+        const res = await fetch(`${relayUrl}${pathWithQuery}`, {
+          headers,
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const h = await res.json();
+        console.log(`  - 中转连通性:       \x1b[32m[ ONLINE ]\x1b[0m ${relayUrl}`);
+        console.log(`  - 队列深度:         inboxPending=${h.depth?.inboxPending ?? 0}, outboxPending=${h.depth?.outboxPending ?? 0}`);
+        console.log(`  - 最近轮询成功:     ${localStatus?.lastPollOkAt || h.heartbeats?.local || '--'} (Muse 心跳: ${h.heartbeats?.muse || '--'})`);
+      } catch (err) {
+        relayHealthy = false;
+        console.log(`  - 中转连通性:       \x1b[31m[ OFFLINE ]\x1b[0m ${relayUrl} (${err.message})`);
+        console.log(`  - 最近轮询成功:     ${localStatus?.lastPollOkAt || '--'}`);
+      }
+    }
+    console.log('');
+
     const allCorePortsUp = svcs.bridgeDashboard.listening
       && svcs.androidWs.listening
       && svcs.gatewayOutbound.listening
       && svcs.hermesGateway.listening
-      && svcs.astrbot.listening;
+      && (!gatewayEnabled || svcs.astrbot.listening);
 
-    console.log(`总体状态: ${allCorePortsUp && verOk ? '\x1b[32m[ ALL GREEN - 核心 5 端口全部在线 ]\x1b[0m' : '\x1b[33m[ PARTIAL / DEGRADED ]\x1b[0m'}`);
+    const overallOk = allCorePortsUp && verOk && relayHealthy;
+    console.log(`总体状态: ${overallOk ? '\x1b[32m[ ALL GREEN - 全部在线 ]\x1b[0m' : '\x1b[33m[ PARTIAL / DEGRADED ]\x1b[0m'}`);
     console.log('\x1b[36m==================================================================\x1b[0m\n');
-    if (!allCorePortsUp || !verOk) {
+    if (!overallOk) {
       process.exitCode = 1;
     }
   } catch (err) {

@@ -12,10 +12,11 @@
     "build": "npm --prefix apps/gateway run build && npm --prefix apps/web run build",
     "build:gateway": "npm --prefix apps/gateway run build",
     "build:web": "npm --prefix apps/web run build",
-    "test": "npm --prefix apps/bridge test && npm --prefix apps/gateway test && npm --prefix apps/muse-bridge test",
+    "test": "npm --prefix apps/bridge test && npm --prefix apps/gateway test && npm --prefix apps/muse-bridge test && npm --prefix apps/muse-relay test",
     "test:bridge": "npm --prefix apps/bridge test",
     "test:gateway": "npm --prefix apps/gateway test",
     "test:muse": "npm --prefix apps/muse-bridge test",
+    "test:relay": "npm --prefix apps/muse-relay test",
     "start:bridge": "npm --prefix apps/bridge start",
     "start:gateway": "npm --prefix apps/gateway start",
     "start:muse": "npm --prefix apps/muse-bridge start"

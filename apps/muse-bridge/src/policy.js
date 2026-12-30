@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { generateKeyHex, keyFingerprint } from './crypto.js';
 
 /**
  * 群聊绝对禁止的 Shell / 文件操作指令特征
@@ -40,23 +41,42 @@ export class OwnerConfigStore {
     if (existsSync(this.configPath)) {
       try {
         const parsed = JSON.parse(readFileSync(this.configPath, 'utf8'));
-        return {
-          ownerUserId: parsed.ownerUserId ? String(parsed.ownerUserId) : '',
+        const ownerUserId = parsed.ownerUserId ? String(parsed.ownerUserId) : '';
+        const allowlist = Array.isArray(parsed.allowlist)
+          ? parsed.allowlist.map(String)
+          : (ownerUserId ? [ownerUserId] : []);
+        const data = {
+          ownerUserId,
           ownerNickname: parsed.ownerNickname || '',
-          bindCode: parsed.bindCode || (parsed.ownerUserId ? '' : generateBindCode()),
+          allowlist: Array.from(new Set(allowlist.filter(Boolean))),
+          pendingUnknowns: parsed.pendingUnknowns && typeof parsed.pendingUnknowns === 'object'
+            ? parsed.pendingUnknowns
+            : {},
+          bindCode: parsed.bindCode || (ownerUserId ? '' : generateBindCode()),
           boundAt: parsed.boundAt || null,
           localApiToken: parsed.localApiToken || randomBytes(24).toString('base64url'),
+          e2eePsk: parsed.e2eePsk || generateKeyHex(32),
+          relayHmacKey: parsed.relayHmacKey || generateKeyHex(32),
         };
+        if (!parsed.e2eePsk || !parsed.relayHmacKey || !Array.isArray(parsed.allowlist)) {
+          this.save(data);
+        }
+        return data;
       } catch {
         // fallback to fresh config
       }
     }
+    const envOwner = process.env.MUSE_OWNER_USER_ID ? String(process.env.MUSE_OWNER_USER_ID).trim() : '';
     const fresh = {
-      ownerUserId: process.env.MUSE_OWNER_USER_ID ? String(process.env.MUSE_OWNER_USER_ID).trim() : '',
+      ownerUserId: envOwner,
       ownerNickname: '',
-      bindCode: process.env.MUSE_OWNER_USER_ID ? '' : generateBindCode(),
-      boundAt: process.env.MUSE_OWNER_USER_ID ? new Date().toISOString() : null,
+      allowlist: envOwner ? [envOwner] : [],
+      pendingUnknowns: {},
+      bindCode: envOwner ? '' : generateBindCode(),
+      boundAt: envOwner ? new Date().toISOString() : null,
       localApiToken: randomBytes(24).toString('base64url'),
+      e2eePsk: generateKeyHex(32),
+      relayHmacKey: generateKeyHex(32),
     };
     this.save(fresh);
     return fresh;
@@ -83,6 +103,7 @@ export class OwnerConfigStore {
   rotateBindCode() {
     this.data.ownerUserId = '';
     this.data.ownerNickname = '';
+    this.data.allowlist = [];
     this.data.boundAt = null;
     this.data.bindCode = generateBindCode();
     this.save();
@@ -100,6 +121,7 @@ export class OwnerConfigStore {
     }
     this.data.ownerUserId = String(userId);
     this.data.ownerNickname = String(nickname || '');
+    this.data.allowlist = Array.from(new Set([...(this.data.allowlist || []), String(userId)]));
     this.data.bindCode = '';
     this.data.boundAt = new Date().toISOString();
     this.save();
@@ -107,7 +129,49 @@ export class OwnerConfigStore {
   }
 
   isOwner(userId) {
-    return Boolean(this.data.ownerUserId) && String(userId) === String(this.data.ownerUserId);
+    const uid = String(userId || '');
+    if (!uid) return false;
+    if (this.data.ownerUserId && uid === String(this.data.ownerUserId)) return true;
+    return Array.isArray(this.data.allowlist) && this.data.allowlist.includes(uid);
+  }
+
+  recordUnknownSender(userId, nickname = '') {
+    const uid = String(userId || '');
+    if (!uid) return;
+    if (!this.data.pendingUnknowns || typeof this.data.pendingUnknowns !== 'object') {
+      this.data.pendingUnknowns = {};
+    }
+    const prev = this.data.pendingUnknowns[uid] || { count: 0, nickname: '', lastSeenAt: '' };
+    this.data.pendingUnknowns[uid] = {
+      count: prev.count + 1,
+      nickname: nickname || prev.nickname || '',
+      lastSeenAt: new Date().toISOString(),
+    };
+    this.save();
+  }
+
+  /**
+   * 白名单审批单向锁：仅允许 local_cli 或 muse_main_chat 来源提权，严禁微信渠道提权
+   */
+  allowSender(userId, source = 'wechat') {
+    if (source !== 'local_cli' && source !== 'muse_main_chat') {
+      return { ok: false, reason: 'forbidden_escalation_source' };
+    }
+    const uid = String(userId || '').trim();
+    if (!uid) return { ok: false, reason: 'empty_user_id' };
+    this.data.allowlist = Array.from(new Set([...(this.data.allowlist || []), uid]));
+    if (this.data.pendingUnknowns && this.data.pendingUnknowns[uid]) {
+      delete this.data.pendingUnknowns[uid];
+    }
+    this.save();
+    return { ok: true, allowlist: this.data.allowlist };
+  }
+
+  keyFingerprints() {
+    return {
+      e2eePsk: keyFingerprint(this.data.e2eePsk),
+      relayHmacKey: keyFingerprint(this.data.relayHmacKey),
+    };
   }
 
   publicSnapshot() {
@@ -115,8 +179,11 @@ export class OwnerConfigStore {
       bound: Boolean(this.data.ownerUserId),
       ownerUserId: this.data.ownerUserId || null,
       ownerNickname: this.data.ownerNickname || null,
+      allowlistCount: (this.data.allowlist || []).length,
+      pendingUnknownCount: Object.keys(this.data.pendingUnknowns || {}).length,
       boundAt: this.data.boundAt || null,
       hasBindCode: Boolean(this.data.bindCode),
+      keyFingerprints: this.keyFingerprints(),
     };
   }
 }

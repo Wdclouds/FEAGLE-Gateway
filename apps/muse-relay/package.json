@@ -1,0 +1,14 @@
+{
+  "name": "feagle-muse-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-knowledge encrypted outbound-only relay queue for FEAGLE-Gateway <-> Muse cloud",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/*.test.js\""
+  }
+}

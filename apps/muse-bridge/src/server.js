@@ -103,6 +103,8 @@ export class MuseBridgeServer {
     maxReplyDelayMs = 1200,
     outboxPollMs = 400,
     confirmTtlMs = 120_000,
+    debounceMs = 2500,
+    onInboxReady = null,
   }) {
     // 安全红线：强制仅绑定本机回环地址，禁止暴露到局域网或公网
     if (wsHost !== '127.0.0.1' && wsHost !== 'localhost') {
@@ -123,6 +125,8 @@ export class MuseBridgeServer {
     this.maxReplyDelayMs = maxReplyDelayMs;
     this.outboxPollMs = outboxPollMs;
     this.confirmTtlMs = confirmTtlMs;
+    this.debounceMs = Math.max(0, Number(debounceMs) || 0);
+    this.onInboxReady = onInboxReady;
 
     this.wsHttpServer = null;
     this.wss = null;
@@ -130,6 +134,7 @@ export class MuseBridgeServer {
     this.activeSocket = null;
     this.pendingActions = new Map();
     this.chatQueues = new Map();
+    this.debounceBuffers = new Map();
     this.outboxTimer = null;
     this.flushingOutbox = false;
   }
@@ -210,6 +215,10 @@ export class MuseBridgeServer {
   }
 
   async stop() {
+    for (const buf of this.debounceBuffers.values()) {
+      clearTimeout(buf.timer);
+    }
+    this.debounceBuffers.clear();
     if (this.outboxTimer) clearInterval(this.outboxTimer);
     this.outboxTimer = null;
     for (const pending of this.pendingActions.values()) {
@@ -350,8 +359,9 @@ export class MuseBridgeServer {
       return;
     }
 
-    // 2. 陌生人私聊默认丢弃并记录审计
+    // 2. 陌生人私聊默认丢弃并记录审计 + 待批名单
     if (!this.ownerConfig.isOwner(senderId)) {
+      this.ownerConfig.recordUnknownSender(senderId, senderName);
       this.store.insertInboxEvent({
         chatId,
         chatType: 'private',
@@ -460,8 +470,8 @@ export class MuseBridgeServer {
       return;
     }
 
-    // 查询类消息直接写入收件箱，供 Muse 钩子轮询认领
-    this.store.insertInboxEvent({
+    // 查询类消息经 2.5s 连发合并窗口后写入收件箱，供 Muse / 中转推送
+    this.enqueueCoalescedInbox({
       chatId,
       chatType: 'private',
       senderId,
@@ -473,9 +483,57 @@ export class MuseBridgeServer {
       rawMessageId,
       isAtBot: false,
       commandTier: 'query',
-      status: 'pending',
     });
-    safeLog('INFO', `Private query enqueued from owner ${senderId}: ${text.slice(0, 80)}`);
+    safeLog('INFO', `Private query buffered from owner ${senderId}: ${text.slice(0, 80)}`);
+  }
+
+  enqueueCoalescedInbox(item) {
+    const commit = (merged) => {
+      this.store.insertInboxEvent({
+        ...merged,
+        status: 'pending',
+      });
+      this.onInboxReady?.();
+    };
+
+    if (this.debounceMs <= 0) {
+      commit(item);
+      return;
+    }
+
+    const key = `${item.chatType}:${item.chatId}:${item.senderId}`;
+    const existing = this.debounceBuffers.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      if (item.text) {
+        existing.payload.text = existing.payload.text
+          ? `${existing.payload.text}\n${item.text}`
+          : item.text;
+      }
+      if (item.mediaPaths?.length) {
+        existing.payload.mediaPaths = [...existing.payload.mediaPaths, ...item.mediaPaths];
+        existing.payload.messageType = existing.payload.text ? 'mixed' : 'image';
+      }
+      if (item.rawMessageId) existing.payload.rawMessageId = item.rawMessageId;
+      if (item.replyToId) existing.payload.replyToId = item.replyToId;
+      existing.timer = setTimeout(() => {
+        this.debounceBuffers.delete(key);
+        commit(existing.payload);
+      }, this.debounceMs);
+      existing.timer.unref?.();
+      return;
+    }
+
+    const entry = {
+      payload: { ...item, mediaPaths: [...(item.mediaPaths || [])] },
+      timer: null,
+    };
+    entry.timer = setTimeout(() => {
+      this.debounceBuffers.delete(key);
+      commit(entry.payload);
+    }, this.debounceMs);
+    entry.timer.unref?.();
+    this.debounceBuffers.set(key, entry);
   }
 
   async handleGroupMessage({
@@ -539,8 +597,8 @@ export class MuseBridgeServer {
       return;
     }
 
-    // 3. 群聊 @ 唤醒的普通查询消息：写入收件箱供 Muse 认领回复
-    this.store.insertInboxEvent({
+    // 3. 群聊 @ 唤醒的普通查询消息：经连发合并窗口写入收件箱（强制只读，由下游标注 readonly=true）
+    this.enqueueCoalescedInbox({
       chatId,
       chatType: 'group',
       senderId,
@@ -552,9 +610,8 @@ export class MuseBridgeServer {
       rawMessageId,
       isAtBot: true,
       commandTier: 'query',
-      status: 'pending',
     });
-    safeLog('INFO', `Group @mention enqueued (group=${chatId}, sender=${senderId}): ${text.slice(0, 80)}`);
+    safeLog('INFO', `Group @mention buffered (group=${chatId}, sender=${senderId}): ${text.slice(0, 80)}`);
   }
 
   async sendOneBotAction(action, params, timeoutMs = 30_000) {
@@ -588,10 +645,13 @@ export class MuseBridgeServer {
   }
 
   async dispatchReplyRow(row) {
-    const jitter = this.minReplyDelayMs + Math.floor(
-      Math.random() * Math.max(0, this.maxReplyDelayMs - this.minReplyDelayMs + 1),
-    );
-    if (jitter > 0) await sleep(jitter);
+    // 群聊延迟交由 Bridge 侧 groupJitter 统一控制，此处置 0ms 避免双重延迟
+    if (row.chat_type !== 'group') {
+      const jitter = this.minReplyDelayMs + Math.floor(
+        Math.random() * Math.max(0, this.maxReplyDelayMs - this.minReplyDelayMs + 1),
+      );
+      if (jitter > 0) await sleep(jitter);
+    }
 
     const segments = [];
     if (row.reply_to_message_id) {
