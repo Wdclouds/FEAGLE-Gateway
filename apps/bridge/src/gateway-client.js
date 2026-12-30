@@ -1,12 +1,13 @@
 import http from 'node:http';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const GATEWAY_INBOUND_URL = process.env.GATEWAY_INBOUND_URL || 'http://127.0.0.1:6185/inbound';
 const OUTBOUND_PORT = Number(process.env.GATEWAY_OUTBOUND_PORT || 6192);
 const OUTBOUND_PATH = '/gw/outbound';
-const IMG_DIR = process.env.WX_IMG_DIR || '/tmp/wx-gateway-img';
+const IMG_DIR = process.env.WX_IMG_DIR || path.join(os.tmpdir(), 'wx-gateway-img');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

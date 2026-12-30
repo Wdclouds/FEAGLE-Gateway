@@ -3,6 +3,11 @@
 .env.*
 !.env.example
 apps/bridge/.env
+apps/gateway/.env
+apps/muse-bridge/.env
+apps/muse-bridge/config.local.json
+apps/muse-bridge/muse-secrets.json
+*secrets*.json
 
 # Runtime state and credentials
 data/

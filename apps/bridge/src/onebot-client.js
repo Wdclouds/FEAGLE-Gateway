@@ -25,6 +25,34 @@ function failed(message, echo, retcode = 100) {
   };
 }
 
+export function extractMessageParts(message) {
+  const segments = typeof message === 'string'
+    ? parseMessageSegments(message)
+    : (Array.isArray(message) ? message : []);
+  const images = [];
+  let replyId = null;
+  const textSegments = [];
+
+  for (const segment of segments) {
+    if (!segment) continue;
+    const type = segment.type;
+    const data = segment.data || {};
+    if (type === 'image' && (data.file || data.url)) {
+      images.push(String(data.file || data.url));
+    } else if (type === 'reply' && data.id) {
+      replyId = String(data.id);
+    } else {
+      textSegments.push(segment);
+    }
+  }
+
+  return {
+    text: formatSegmentsToText(textSegments),
+    images,
+    replyId,
+  };
+}
+
 export function extractPlainText(message) {
   if (typeof message === 'string') {
     // 递归解析字符串中的 CQ 码（如 [CQ:at,qq=123] [CQ:reply,id=456] 文本）
@@ -620,12 +648,26 @@ export class OneBotClient {
             response = failed('机器人处于定时休眠时段', echo, 1403);
             break;
           }
-          const text = extractPlainText(params.message);
-          if (!text) {
+          const { text, images, replyId } = extractMessageParts(params.message);
+          if (!text && images.length === 0) {
             response = failed('私聊消息内容不能为空', echo, 1404);
             break;
           }
-          const result = await this.wechat.sendText(params.user_id, text);
+          let finalText = text;
+          if (replyId && finalText) {
+            const quoted = this.idMap.message(replyId);
+            const quotedText = quoted?.raw_message ? String(quoted.raw_message).slice(0, 60) : '';
+            if (quotedText) finalText = `「引用: ${quotedText}」\n${finalText}`;
+          }
+          let result = null;
+          if (finalText) {
+            result = await this.wechat.sendText(params.user_id, finalText);
+          }
+          for (const imgFile of images) {
+            if (typeof this.wechat.sendImage === 'function') {
+              result = await this.wechat.sendImage(params.user_id, imgFile, true);
+            }
+          }
           response = ok({
             message_id: Number(result?.MsgID || result?.MsgId || Date.now() % 2_000_000_000),
           }, echo);
@@ -637,12 +679,26 @@ export class OneBotClient {
             response = failed('机器人处于定时休眠时段', echo, 1403);
             break;
           }
-          const text = extractPlainText(params.message);
-          if (!text) {
+          const { text, images, replyId } = extractMessageParts(params.message);
+          if (!text && images.length === 0) {
             response = failed('群聊回复内容不能为空', echo, 1404);
             break;
           }
-          const result = await this.wechat.sendGroupText(params.group_id, text);
+          let finalText = text;
+          if (replyId && finalText) {
+            const quoted = this.idMap.message(replyId);
+            const quotedText = quoted?.raw_message ? String(quoted.raw_message).slice(0, 60) : '';
+            if (quotedText) finalText = `「引用: ${quotedText}」\n${finalText}`;
+          }
+          let result = null;
+          if (finalText) {
+            result = await this.wechat.sendGroupText(params.group_id, finalText);
+          }
+          for (const imgFile of images) {
+            if (typeof this.wechat.sendGroupImage === 'function') {
+              result = await this.wechat.sendGroupImage(params.group_id, imgFile, true);
+            }
+          }
           response = ok({
             message_id: Number(result?.MsgID || result?.MsgId || Date.now() % 2_000_000_000),
           }, echo);
@@ -651,29 +707,38 @@ export class OneBotClient {
         case 'send_msg': {
           const messageType = params.message_type
             || (params.group_id ? 'group' : 'private');
+          const { text, images, replyId } = extractMessageParts(params.message);
+          if (!text && images.length === 0) {
+            response = failed(messageType === 'group' ? '群聊回复内容不能为空' : '私聊消息内容不能为空', echo, 1404);
+            break;
+          }
+          let finalText = text;
+          if (replyId && finalText) {
+            const quoted = this.idMap.message(replyId);
+            const quotedText = quoted?.raw_message ? String(quoted.raw_message).slice(0, 60) : '';
+            if (quotedText) finalText = `「引用: ${quotedText}」\n${finalText}`;
+          }
+          let result = null;
           if (messageType === 'group') {
             this.releaseOldestForUser(`group:${params.group_id}`);
-            const text = extractPlainText(params.message);
-            if (!text) {
-              response = failed('群聊回复内容不能为空', echo, 1404);
-              break;
+            if (finalText) result = await this.wechat.sendGroupText(params.group_id, finalText);
+            for (const imgFile of images) {
+              if (typeof this.wechat.sendGroupImage === 'function') {
+                result = await this.wechat.sendGroupImage(params.group_id, imgFile, true);
+              }
             }
-            const result = await this.wechat.sendGroupText(params.group_id, text);
-            response = ok({
-              message_id: Number(result?.MsgID || result?.MsgId || Date.now() % 2_000_000_000),
-            }, echo);
           } else {
             this.releaseOldestForUser(params.user_id);
-            const text = extractPlainText(params.message);
-            if (!text) {
-              response = failed('私聊消息内容不能为空', echo, 1404);
-              break;
+            if (finalText) result = await this.wechat.sendText(params.user_id, finalText);
+            for (const imgFile of images) {
+              if (typeof this.wechat.sendImage === 'function') {
+                result = await this.wechat.sendImage(params.user_id, imgFile, true);
+              }
             }
-            const result = await this.wechat.sendText(params.user_id, text);
-            response = ok({
-              message_id: Number(result?.MsgID || result?.MsgId || Date.now() % 2_000_000_000),
-            }, echo);
           }
+          response = ok({
+            message_id: Number(result?.MsgID || result?.MsgId || Date.now() % 2_000_000_000),
+          }, echo);
           break;
         }
         case 'get_login_info':

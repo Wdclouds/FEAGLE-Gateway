@@ -27,11 +27,16 @@ FEAGLE Gateway CLI
 
 Usage / 用法:
   .\feagle.cmd setup            Interactive terminal setup wizard / 终端交互式安装配置向导
-  .\feagle.cmd start            Start local service stack / 启动本地全套服务栈 (Bridge + 大脑 + 记忆)
-  .\feagle.cmd doctor           Run system health check / 运行系统体检大夫
-  .\feagle.cmd bridge start     Start the SSH tunnel / 启动 SSH 隧道模式
-  .\feagle.cmd bridge status    Check the managed tunnel / 检查隧道状态
-  .\feagle.cmd bridge exit      Stop the managed tunnel / 退出隧道
+  .\feagle.cmd start            Start local service stack / 启动本地全套服务栈 (Bridge + Gateway + Muse)
+  .\feagle.cmd stop             Stop local service stack / 一键停止本地全套服务栈
+  .\feagle.cmd doctor           Run system health check / 运行系统体检大夫 (端口/进程/平板/防火墙/守护)
+  .\feagle.cmd status           Alias for doctor / 查看运行状态
+  .\feagle.cmd firewall <act>   Manage LAN-only firewall rules / 管理局域网防火墙规则 (status|apply|remove)
+  .\feagle.cmd daemon <act>     Manage Windows startup daemon / 管理开机自启守护 (status|install|start|stop|uninstall)
+  .\feagle.cmd muse <act>       Muse bridge CLI / Muse 桥管理 (status|bind|inbox|reply)
+  .\feagle.cmd secrets          Run secret & git hygiene check / 运行密钥与仓库脱敏门禁
+  .\feagle.cmd backup           Create sanitized zip backup / 创建脱敏备份归档
+  .\feagle.cmd bridge start     Start the SSH tunnel / 启动 SSH 隧道模式 (仅远端 ECS 使用)
   .\feagle.cmd android doctor   Diagnose Android tablet connection / 诊断安卓平板连接
   .\feagle.cmd env              Check environment & runtimes / 检查运行环境
   .\feagle.cmd protocol check   Verify OneBot v11 schema / 协议校验
@@ -47,9 +52,39 @@ switch ($Component.ToLowerInvariant()) {
     & node (Join-Path $projectRoot 'tools\windows\start-local.js') @RemainingArguments
     exit $LASTEXITCODE
   }
-  'doctor' {
+  'stop' {
+    & node (Join-Path $projectRoot 'tools\windows\stop-local.js') @RemainingArguments
+    exit $LASTEXITCODE
+  }
+  { $_ -in @('doctor', 'status') } {
     & node (Join-Path $projectRoot 'tools\windows\doctor.js') @RemainingArguments
     exit $LASTEXITCODE
+  }
+  'firewall' {
+    $act = if ($RemainingArguments -and $RemainingArguments.Count -gt 0) { $RemainingArguments[0] } else { 'status' }
+    & (Join-Path $projectRoot 'tools\windows\firewall-lan.ps1') -Action $act
+    if (-not $?) { exit 1 }
+    exit 0
+  }
+  'daemon' {
+    $act = if ($RemainingArguments -and $RemainingArguments.Count -gt 0) { $RemainingArguments[0] } else { 'status' }
+    & (Join-Path $projectRoot 'tools\windows\daemon-task.ps1') -Action $act
+    if (-not $?) { exit 1 }
+    exit 0
+  }
+  'muse' {
+    & node (Join-Path $projectRoot 'apps\muse-bridge\src\cli.js') @RemainingArguments
+    exit $LASTEXITCODE
+  }
+  'secrets' {
+    & (Join-Path $projectRoot 'scripts\check-secrets.ps1')
+    if (-not $?) { exit 1 }
+    exit 0
+  }
+  'backup' {
+    & (Join-Path $projectRoot 'scripts\backup-pack.ps1')
+    if (-not $?) { exit 1 }
+    exit 0
   }
   'bridge' {
     & (Join-Path $projectRoot 'tools\windows-bridge\wxbot.ps1') `

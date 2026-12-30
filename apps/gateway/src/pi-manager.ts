@@ -1,8 +1,118 @@
-import { spawn, ChildProcess } from 'node:child_process';
+import { spawn, execFileSync, ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { extname } from 'node:path';
 import * as readline from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { config } from './config.js';
 import { getTaskCtx } from './control.js';
+
+/**
+ * 跨平台解析 Pi 可执行文件与 spawn 参数：
+ * - Windows 下 npm/pnpm 全局或本地 shim 多为 .cmd/.bat（如 C:\Users\...\pi.cmd），
+ *   Node.js 直接 spawn('pi') 会触发 ENOENT，需要解析完整路径并对 .cmd/.bat 启用 cmd.exe 包装。
+ */
+export function resolvePiSpawnSpec(bin: string): { command: string; args: string[]; windowsHide: boolean } {
+  const baseArgs = ['--mode', 'rpc'];
+  if (process.platform !== 'win32') {
+    return { command: bin, args: baseArgs, windowsHide: true };
+  }
+
+  let resolved = bin;
+  const hasExt = Boolean(extname(bin));
+  if (!existsSync(resolved)) {
+    const candidates = hasExt ? [bin] : [`${bin}.cmd`, `${bin}.exe`, `${bin}.bat`, bin];
+    const direct = candidates.find((c) => existsSync(c));
+    if (direct) {
+      resolved = direct;
+    } else {
+      try {
+        const out = execFileSync('where.exe', [bin], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+        });
+        const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        // 优先 .cmd / .exe，避免选中无扩展名的 POSIX shell shim
+        resolved = lines.find((l) => /\.(cmd|exe|bat)$/i.test(l)) || lines[0] || bin;
+      } catch {
+        // 保留原值，由 spawn error 事件报告
+      }
+    }
+  }
+
+  if (/\.(cmd|bat)$/i.test(resolved)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', `"${resolved}" --mode rpc`],
+      windowsHide: true,
+    };
+  }
+  return { command: resolved, args: baseArgs, windowsHide: true };
+}
+
+/**
+ * 构造跨平台安全的 Pi 子进程环境变量：
+ * - Linux 维持干净 PATH（避免宿主 LD_LIBRARY_PATH 污染）
+ * - Windows 保留 SystemRoot/ComSpec/USERPROFILE/PATH 等核心系统变量，避免 spawn 或子命令异常
+ */
+export function buildPiEnv(): Record<string, string> {
+  if (process.platform === 'win32') {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && k !== 'LD_LIBRARY_PATH') env[k] = v;
+    }
+    env.NODE_OPTIONS = `--max-old-space-size=${config.pi.maxOldSpace}`;
+    if (config.proxyUrl) {
+      env.HTTP_PROXY = config.proxyUrl;
+      env.HTTPS_PROXY = config.proxyUrl;
+    }
+    env.NO_PROXY = env.NO_PROXY || '127.0.0.1,localhost';
+    return env;
+  }
+
+  const env: Record<string, string> = {
+    PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    HOME: process.env.HOME || '/root',
+    LANG: 'C.UTF-8',
+    NODE_OPTIONS: `--max-old-space-size=${config.pi.maxOldSpace}`,
+    NO_PROXY: '127.0.0.1,localhost',
+  };
+  if (config.proxyUrl) {
+    env.HTTP_PROXY = config.proxyUrl;
+    env.HTTPS_PROXY = config.proxyUrl;
+  }
+  return env;
+}
+
+/**
+ * 跨平台优雅/强制回收子进程树：
+ * - Windows 下 SIGTERM 不会级联终止 cmd.exe -> node.exe 子进程树，使用 taskkill /T /F 防止孤儿进程驻留。
+ */
+export function terminateProcessTree(proc: ChildProcess): void {
+  try {
+    proc.stdin?.end();
+  } catch { /* ignore */ }
+
+  if (process.platform === 'win32') {
+    if (proc.pid) {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.unref();
+        return;
+      } catch {
+        // fallback to proc.kill
+      }
+    }
+    try { proc.kill(); } catch { /* ignore */ }
+    return;
+  }
+
+  try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+}
 
 export interface PiToolCall {
   name: string;
@@ -75,10 +185,11 @@ export class SinglePiManager extends EventEmitter {
   /** /cd 用：空闲时立即杀掉进程，让下个任务以新 cwd 冷启动；忙时返回 false */
   killIfIdle(): boolean {
     if (this.pending || !this.proc) return !this.pending; // 无进程视为成功
-    this.proc.kill('SIGTERM');
+    const target = this.proc;
     this.proc = null;
     this.rl?.close();
     this.rl = null;
+    terminateProcessTree(target);
     this.emit('recycled');
     return true;
   }
@@ -107,23 +218,33 @@ export class SinglePiManager extends EventEmitter {
       this.pendingWorkspace = null;
     }
 
-    // 干净环境：洗掉宿主 shell 的 LD_LIBRARY_PATH 污染（trae 运行时会弄坏 node 动态链接）
-    const env: Record<string, string> = {
-      PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      HOME: '/root',
-      LANG: 'C.UTF-8',
-      NODE_OPTIONS: `--max-old-space-size=${config.pi.maxOldSpace}`,
-      HTTP_PROXY: config.proxyUrl,
-      HTTPS_PROXY: config.proxyUrl,
-      NO_PROXY: '127.0.0.1,localhost,100.70.137.52',
-    };
+    const env = buildPiEnv();
+    const spec = resolvePiSpawnSpec(config.pi.bin);
+    const spawnCwd = existsSync(this.cwd) ? this.cwd : process.cwd();
 
-    this.proc = spawn(config.pi.bin, ['--mode', 'rpc'], {
-      cwd: this.cwd,
+    this.proc = spawn(spec.command, spec.args, {
+      cwd: spawnCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: spec.windowsHide,
+      windowsVerbatimArguments: process.platform === 'win32' && spec.args[0] === '/d',
     });
     this.procStartAt = Date.now();
+
+    this.proc.on('error', (err) => {
+      this.emit('log', `Pi spawn error: ${err.message}`);
+      this.proc = null;
+      this.rl?.close();
+      this.rl = null;
+      if (this.pending) {
+        const p = this.pending;
+        this.pending = null;
+        p.resolve({
+          ok: false, text: '', tools: p.tools,
+          error: `Pi 进程启动失败: ${err.message}`, durationMs: Date.now() - p.startedAt,
+        });
+      }
+    });
 
     this.proc.on('exit', () => {
       this.proc = null;
@@ -289,8 +410,11 @@ export class SinglePiManager extends EventEmitter {
     // 闲置 3 分钟且非 BUSY → 杀进程释放内存
     this.idleTimer = setTimeout(() => {
       if (!this.pending && this.proc) {
-        this.proc.kill('SIGTERM');
+        const target = this.proc;
         this.proc = null;
+        this.rl?.close();
+        this.rl = null;
+        terminateProcessTree(target);
         this.emit('recycled');
       }
     }, config.pi.idleTimeoutMs);

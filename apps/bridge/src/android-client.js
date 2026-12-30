@@ -1,9 +1,11 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
-import { extname } from 'node:path';
+import os from 'node:os';
+import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDataPath } from './paths.js';
+import { resolveLanBindHost } from './network.js';
 import { WebSocket, WebSocketServer } from 'ws';
 import { WECHAT_ADMIN_MODES } from './control-state.js';
 import { AndroidPairingStore } from './android-pairing-store.js';
@@ -129,7 +131,10 @@ export class AndroidWechatClient {
     onGroupImage = async () => {},
     onNotice = async () => {},
     onSelfAvatar = async () => {},
-    host = process.env.ANDROID_WS_HOST || '0.0.0.0',
+    host = resolveLanBindHost(
+      process.env.ANDROID_WS_HOST || process.env.ANDROID_WS_BIND_HOST,
+      { serviceName: 'AndroidWechatClient' },
+    ),
     port = positiveInteger(process.env.ANDROID_WS_PORT, 6191),
     path = process.env.ANDROID_WS_PATH || '/android',
     token = process.env.ANDROID_BRIDGE_TOKEN || '',
@@ -705,7 +710,10 @@ export class AndroidWechatClient {
   async decodeWxgfToJpeg(imageBase64) {
     const run = async () => {
       if (!imageBase64 || imageBase64.length === 0) return null;
-      const tmpIn = `/tmp/wxgf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.wxgf`;
+      const tmpIn = join(
+        os.tmpdir(),
+        `wxgf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.wxgf`,
+      );
       const tmpOut = `${tmpIn}.jpg`;
       try {
         const raw = Buffer.from(imageBase64, 'base64');

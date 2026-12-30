@@ -20,8 +20,9 @@ function addColumn(table: string, col: string, def: string): void {
 }
 
 export function migrate(): void {
+  const defaultWorkspaceSql = config.pi.defaultCwd.replace(/'/g, "''");
   addColumn('sessions', 'persona_id', `TEXT NOT NULL DEFAULT 'architect'`);
-  addColumn('sessions', 'workspace', `TEXT NOT NULL DEFAULT '/opt/FEAGLEwxbot'`);
+  addColumn('sessions', 'workspace', `TEXT NOT NULL DEFAULT '${defaultWorkspaceSql}'`);
   addColumn('sessions', 'pending_confirm_id', 'TEXT');
   addColumn('sessions', 'mode', `TEXT NOT NULL DEFAULT 'chat'`); // chat | sentry | mute
   addColumn('trace_logs', 'req_id', 'TEXT');
@@ -230,15 +231,25 @@ function readFileCached(filePath: string): string | null {
 
 /** 尝试从微信桥接数据库 contacts / entities 表反查真实微信群名称 */
 function resolveRealGroupName(chatId: string): string {
+  let mappingDb: DatabaseSync | null = null;
   try {
-    const dbPath = join(process.cwd(), 'data', 'wechat', 'mapping.sqlite');
-    if (!existsSync(dbPath)) return '';
-    const mappingDb = new DatabaseSync(dbPath);
+    const dataRoot = process.env.DATA_DIR || join(config.pi.defaultCwd, 'data');
+    const candidates = [
+      join(dataRoot, 'wechat', 'mapping.sqlite'),
+      join(process.cwd(), 'data', 'wechat', 'mapping.sqlite'),
+    ];
+    const dbPath = candidates.find((p) => existsSync(p));
+    if (!dbPath) return '';
+    mappingDb = new DatabaseSync(dbPath);
+    mappingDb.exec('PRAGMA busy_timeout = 5000;');
     const row = mappingDb.prepare('SELECT name FROM contacts WHERE talker = ?').get(chatId) as { name?: string } | undefined;
     if (row?.name) return row.name;
     const entityRow = mappingDb.prepare("SELECT nickname FROM entities WHERE protocol_id = ? AND kind = 'group'").get(chatId) as { nickname?: string } | undefined;
     if (entityRow?.nickname) return entityRow.nickname;
   } catch {}
+  finally {
+    try { mappingDb?.close(); } catch {}
+  }
   return '';
 }
 

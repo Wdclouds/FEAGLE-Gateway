@@ -1,22 +1,31 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const REPO_ROOT = resolve(ROOT, '..', '..');
 
-// 轻量 .env 解析（避免 dotenv 依赖）
+// 轻量 .env 解析（避免 dotenv 依赖；兼容 Windows CRLF）
 function loadEnv(): Record<string, string> {
   const out: Record<string, string> = {};
   const paths = [
     join(ROOT, '.env'),
-    join(ROOT, '..', '..', '.env'),
+    join(REPO_ROOT, '.env'),
   ];
   for (const p of paths) {
     try {
       const raw = readFileSync(p, 'utf8');
-      for (const line of raw.split('\n')) {
-        const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)\s*$/);
-        if (m && !line.trim().startsWith('#') && !out[m[1]]) out[m[1]] = m[2];
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const m = trimmed.match(/^([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/);
+        if (m && !out[m[1]]) {
+          let val = m[2].trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1);
+          }
+          out[m[1]] = val;
+        }
       }
     } catch { /* 容错 */ }
   }
@@ -81,7 +90,12 @@ export const config = {
   pi: {
     bin: get('PI_BIN', 'pi'),
     idleTimeoutMs: getNum('PI_IDLE_TIMEOUT_MS', 3 * 60 * 1000), // 3 分钟
-    defaultCwd: get('PI_CWD', '/opt/FEAGLEwxbot'),
+    defaultCwd: (() => {
+      const configured = get('PI_CWD', '');
+      if (configured && existsSync(configured)) return configured;
+      if (process.platform === 'win32') return REPO_ROOT;
+      return configured || (existsSync('/opt/FEAGLEwxbot') ? '/opt/FEAGLEwxbot' : REPO_ROOT);
+    })(),
     maxOldSpace: getNum('PI_MAX_OLD_SPACE', 256),               // V8 硬限 256MB
     promptTimeoutMs: getNum('PI_PROMPT_TIMEOUT_MS', 10 * 60 * 1000),
   },

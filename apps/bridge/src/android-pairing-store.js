@@ -37,6 +37,7 @@ export class AndroidPairingStore {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS android_pairing_codes (
         code_hash TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,

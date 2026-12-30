@@ -12,7 +12,7 @@ import { GROUP_CHAT_MODES } from './group-chat.js';
 import { BridgeSettingsStore } from './bridge-settings.js';
 import { OutboundImageStore } from './image-store.js';
 import { resolveDataPath } from './paths.js';
-import os from 'node:os';
+import { getLanIps, resolveLanBindHost } from './network.js';
 
 function positiveInteger(value, fallback) {
   const parsed = Number(value);
@@ -90,17 +90,41 @@ try {
   state.addError('idmap-list-groups', error);
 }
 
+const onebotEnabled = process.env.ONEBOT_ENABLED === 'true'
+  || process.env.MUSE_BRIDGE_ENABLED === 'true';
+const gatewayForwardEnabled = process.env.GATEWAY_FORWARD_ENABLED !== 'false';
+
+async function fanOutInbound(method, payload) {
+  const tasks = [];
+  if (gatewayForwardEnabled && gateway) {
+    tasks.push(
+      gateway[method](payload).catch((err) => {
+        if (!onebotEnabled) throw err;
+        console.warn(`[Bridge] gateway.${method} skipped/failed: ${err.message}`);
+      }),
+    );
+  }
+  if (onebotEnabled && onebot) {
+    tasks.push(
+      onebot[method](payload).catch((err) => {
+        console.warn(`[Bridge] onebot.${method} failed: ${err.message}`);
+      }),
+    );
+  }
+  await Promise.all(tasks);
+}
+
 const commonWechatOptions = {
   state,
   idMap,
   isSleeping: () => false,
   messageGuard: null,
   initialAdminMode: savedControl.wechatAdminMode,
-  onPrivateText: async (message) => gateway.sendPrivateText(message),
-  onGroupText: async (message) => gateway.sendGroupText(message),
-  onPrivateImage: async (message) => gateway.sendPrivateImage(message),
-  onGroupImage: async (message) => gateway.sendGroupImage(message),
-  onNotice: async (event) => gateway.sendNotice(event),
+  onPrivateText: async (message) => fanOutInbound('sendPrivateText', message),
+  onGroupText: async (message) => fanOutInbound('sendGroupText', message),
+  onPrivateImage: async (message) => fanOutInbound('sendPrivateImage', message),
+  onGroupImage: async (message) => fanOutInbound('sendGroupImage', message),
+  onNotice: async (event) => fanOutInbound('sendNotice', event),
   onSelfAvatar: async (message) => {
     try {
       controlStore.saveSelfAvatar(message);
@@ -127,13 +151,22 @@ const commonWechatOptions = {
 };
 
 const outboundImageStore = new OutboundImageStore();
+const dashboardHost = resolveLanBindHost(
+  process.env.BOT_DASHBOARD_HOST || process.env.DASHBOARD_BIND_HOST,
+  { serviceName: 'DashboardServer' },
+);
+const androidWsHost = resolveLanBindHost(
+  process.env.ANDROID_WS_HOST || process.env.ANDROID_WS_BIND_HOST,
+  { serviceName: 'AndroidWechatClient' },
+);
 const wechat = new AndroidWechatClient({
   ...commonWechatOptions,
+  host: androidWsHost,
   imageStore: outboundImageStore,
 });
 const dashboard = new DashboardServer({
   state,
-  host: '0.0.0.0',
+  host: dashboardHost,
   port: Number(process.env.BOT_DASHBOARD_PORT || 6190),
   idMap,
   imageStore: outboundImageStore,
@@ -172,33 +205,22 @@ gateway = new GatewayClient({ state, idMap, wechat });
 
 // quiet-hours schedule decoupled
 
-function getLanIps() {
-  const nets = os.networkInterfaces();
-  const ips = [];
-  for (const name of Object.keys(nets)) {
-    for (const net of nets[name]) {
-      if (net.family === 'IPv4' && !net.internal) {
-        ips.push(net.address);
-      }
-    }
-  }
-  return ips;
-}
-
 async function main() {
   await dashboard.start();
-  // host mode：AstrBot 由外部管理（hermes-wxbridge.service 不监督 AstrBot），
-  // 仅保留 supervisor 实例用于 /api/status 状态展示，不 bootstrap/spawn。
   await wechat.start();
   gateway.start();
-  // onebot 保持不启动（AstrBot 已退役；WebSocket 服务端不再监听）
+  if (onebotEnabled) {
+    onebot.start();
+    console.log(`[OneBot] 反向 WS 客户端已启用 -> ${process.env.ONEBOT_WS_URL || 'ws://127.0.0.1:6199/ws'}`);
+  }
 
   const lanIps = getLanIps();
   const dashPort = process.env.BOT_DASHBOARD_PORT || 6190;
-  console.log(`[Dashboard] Web控制台已启动: http://127.0.0.1:${dashPort}`);
+  const androidPort = process.env.ANDROID_WS_PORT || 6191;
+  console.log(`[Dashboard] Web控制台(本机): http://127.0.0.1:${dashPort}`);
   if (lanIps.length) {
-    console.log(`[Dashboard] 局域网访问地址: http://${lanIps[0]}:${dashPort}`);
-    console.log(`[Android] 平板配对接入地址: ws://${lanIps[0]}:6191/android`);
+    console.log(`[Dashboard] Web控制台(局域网): http://${lanIps[0]}:${dashPort}`);
+    console.log(`[Android] 平板配对接入地址: ws://${lanIps[0]}:${androidPort}/android`);
   }
 }
 

@@ -1,6 +1,7 @@
 import net from 'node:net';
 import os from 'node:os';
 import { execSync } from 'node:child_process';
+import { getLanIps as getPrivateLanIps } from './network.js';
 
 /**
  * 探测指定 host:port 的 TCP 连通性
@@ -43,19 +44,10 @@ export function checkPort(host, port, timeoutMs = 800) {
 }
 
 /**
- * 获取所有非回环的 IPv4 局域网地址
+ * 获取所有非回环的私有 IPv4 局域网地址（自动过滤代理 TUN / 虚拟网卡）
  */
 export function getLanIps() {
-  const nets = os.networkInterfaces();
-  const ips = [];
-  for (const name of Object.keys(nets)) {
-    for (const netInfo of nets[name] || []) {
-      if (netInfo.family === 'IPv4' && !netInfo.internal) {
-        ips.push(netInfo.address);
-      }
-    }
-  }
-  return ips;
+  return getPrivateLanIps();
 }
 
 /**
@@ -109,29 +101,56 @@ export async function detectNodeRuntime() {
 export async function runSystemDiagnosis({ state = null } = {}) {
   const dashPort = Number(process.env.BOT_DASHBOARD_PORT || 6190);
   const androidWsPort = Number(process.env.ANDROID_WS_HOST_PORT || process.env.ANDROID_WS_PORT || 6191);
+  const gatewayOutboundPort = Number(process.env.GATEWAY_OUTBOUND_PORT || 6192);
   const hermesPort = Number(process.env.ONEBOT_REVERSE_WS_PORT || 6199);
-  const astrbotPort = Number(process.env.ASTRBOT_PORT || 6185);
+  const gatewayPort = Number(process.env.GATEWAY_PORT || process.env.ASTRBOT_PORT || 6185);
   const mnemosynePort = Number(process.env.MNEMOSYNE_PORT || 18010);
 
-  // 并行端口连通性检查
+  const lanIps = getLanIps();
+  const primaryLanIp = lanIps[0] || '127.0.0.1';
+
+  // 并行端口连通性检查（6191 仅绑局域网地址时探测 primaryLanIp 与 127.0.0.1）
   const [
-    bridgeUp,
-    androidWsUp,
+    bridgeLoopbackUp,
+    bridgeLanUp,
+    androidWsLoopbackUp,
+    androidWsLanUp,
+    gatewayOutboundUp,
     hermesUp,
-    astrbotUp,
+    gatewayUp,
     mnemosyneUp,
     nodeInfo,
   ] = await Promise.all([
     checkPort('127.0.0.1', dashPort),
+    primaryLanIp !== '127.0.0.1' ? checkPort(primaryLanIp, dashPort) : Promise.resolve(false),
     checkPort('127.0.0.1', androidWsPort),
+    primaryLanIp !== '127.0.0.1' ? checkPort(primaryLanIp, androidWsPort) : Promise.resolve(false),
+    checkPort('127.0.0.1', gatewayOutboundPort),
     checkPort('127.0.0.1', hermesPort),
-    checkPort('127.0.0.1', astrbotPort),
+    checkPort('127.0.0.1', gatewayPort),
     checkPort('127.0.0.1', mnemosynePort),
     detectNodeRuntime(),
   ]);
 
+  const bridgeUp = bridgeLoopbackUp || bridgeLanUp;
+  const androidWsUp = androidWsLoopbackUp || androidWsLanUp;
+  const astrbotUp = gatewayUp;
+
   const pythonInfo = detectPython();
-  const lanIps = getLanIps();
+
+  // 如果未传入内存 state，尝试向运行中的 Bridge 控制台查询实时平板连接状态
+  let liveSnapshot = state ? state.snapshot() : null;
+  if (!liveSnapshot && bridgeUp) {
+    try {
+      const targetHost = bridgeLoopbackUp ? '127.0.0.1' : primaryLanIp;
+      const res = await fetch(`http://${targetHost}:${dashPort}/api/status`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.ok) liveSnapshot = await res.json();
+    } catch {
+      // ignore
+    }
+  }
 
   // 判定大脑存在状态
   let detectedBackend = 'none';
@@ -146,7 +165,7 @@ export async function runSystemDiagnosis({ state = null } = {}) {
   const configuredBackend = process.env.BOT_BACKEND || (state ? state.snapshot()?.botBackend : 'hermes') || 'hermes';
 
   // 提取 Android 状态
-  const snapshot = state ? state.snapshot() : {};
+  const snapshot = liveSnapshot || {};
   const androidState = snapshot.android || {};
   const wechatState = snapshot.wechat || {};
 
@@ -203,28 +222,35 @@ export async function runSystemDiagnosis({ state = null } = {}) {
       bridgeDashboard: {
         port: dashPort,
         listening: bridgeUp,
-        desc: '微信网关 Web 控制台',
+        lanListening: bridgeLanUp,
+        desc: '微信网关 Web 控制台 (局域网+本机)',
       },
       androidWs: {
         port: androidWsPort,
         listening: androidWsUp,
-        desc: 'Android 平板 Hook 通信网关',
+        lanListening: androidWsLanUp,
+        desc: 'Android 平板 Hook 通信网关 (仅局域网)',
+      },
+      gatewayOutbound: {
+        port: gatewayOutboundPort,
+        listening: gatewayOutboundUp,
+        desc: 'Bridge 出站队列监听 (127.0.0.1)',
       },
       mnemosyneMemory: {
         port: mnemosynePort,
         listening: mnemosyneUp,
         type: process.env.MNEMOSYNE_LOCAL !== 'false' ? 'sqlite_shim_local' : 'remote_rest',
-        desc: '长期记忆与画像服务',
+        desc: '长期记忆与画像服务 (可选)',
       },
       hermesGateway: {
         port: hermesPort,
         listening: hermesUp,
-        desc: 'Hermes Agent 智能体大脑 (OneBot v11 反向 WS)',
+        desc: 'OneBot v11 反向 WS (Muse Bridge / Hermes)',
       },
       astrbot: {
-        port: astrbotPort,
-        listening: astrbotUp,
-        desc: 'AstrBot 插件大脑 (Web & API)',
+        port: gatewayPort,
+        listening: gatewayUp,
+        desc: 'Pi-Wx-Gateway 四层漏斗网关 (127.0.0.1)',
       },
     },
     backend: {

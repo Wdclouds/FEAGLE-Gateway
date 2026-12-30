@@ -16,19 +16,7 @@ import { subscribeLogs, tailLogs } from './terminal-log.js';
 // convSkills decoupled
 import QRCode from 'qrcode';
 import { runSystemDiagnosis } from './doctor.js';
-
-function getAvailableLanIps() {
-  const nets = os.networkInterfaces();
-  const ips = [];
-  for (const name of Object.keys(nets)) {
-    for (const net of nets[name]) {
-      if (net.family === 'IPv4' && !net.internal) {
-        ips.push(net.address);
-      }
-    }
-  }
-  return ips;
-}
+import { getLanIps as getAvailableLanIps, resolveLanBindHost } from './network.js';
 
 const DEFAULT_PUBLIC_ROOT = fileURLToPath(new URL('./public/', import.meta.url));
 
@@ -49,7 +37,7 @@ const GROUP_CHAT_MODES = new Set(['OFF', 'OBSERVE', 'MENTION_ONLY']);
 export class DashboardServer {
   constructor({
     state,
-    host = '0.0.0.0',
+    host = resolveLanBindHost(process.env.BOT_DASHBOARD_HOST, { serviceName: 'DashboardServer' }),
     port = 6190,
     setTestMode = () => state.snapshot(),
     sendNotificationTest = async () => state.snapshot(),
@@ -114,6 +102,8 @@ export class DashboardServer {
     this.switchTransport = switchTransport;
     this.clients = new Set();
     this.publicRoot = publicRoot;
+    this.lastPairingIp = '';
+    this.loopbackServer = null;
     this.server = createServer((request, response) => {
       this.handle(request, response);
     });
@@ -127,7 +117,28 @@ export class DashboardServer {
       this.server.listen(this.port, this.host, () => {
         this.server.off('error', reject);
         console.log(`[Dashboard] listening on http://${this.host}:${this.port}`);
-        resolve();
+        // 局域网绑定模式下同时监听 127.0.0.1，保证本机浏览器与 doctor 探测可用，同时绝不绑定 0.0.0.0
+        const shouldAlsoBindLoopback = this.port > 0
+          && this.host !== '127.0.0.1'
+          && this.host !== 'localhost'
+          && this.host !== '0.0.0.0'
+          && this.host !== '::';
+        if (!shouldAlsoBindLoopback) {
+          resolve();
+          return;
+        }
+        const loopback = createServer((request, response) => {
+          this.handle(request, response);
+        });
+        loopback.once('error', (err) => {
+          console.warn(`[Dashboard] loopback 127.0.0.1:${this.port} bind skipped: ${err.message}`);
+          resolve();
+        });
+        loopback.listen(this.port, '127.0.0.1', () => {
+          this.loopbackServer = loopback;
+          console.log(`[Dashboard] local loopback listening on http://127.0.0.1:${this.port}`);
+          resolve();
+        });
       });
     });
   }
@@ -766,6 +777,9 @@ export class DashboardServer {
       const lanzouUrl = 'https://wwbpz.lanzout.com/ij5Aw4avhhni';
       const lanzouPass = '9qt0';
 
+      const ipChanged = Boolean(this.lastPairingIp && this.lastPairingIp !== hostname);
+      this.lastPairingIp = hostname;
+
       const payload = {
         endpoint,
         ...(token ? { token } : {}),
@@ -788,6 +802,8 @@ export class DashboardServer {
             lanzouPass,
             selectedIp: hostname,
             lanIps,
+            ipChanged,
+            fixedIpTip: '建议在路由器 DHCP 静态分配或 Windows 网卡中固定本机局域网 IP；若 IP 变化，刷新本页即可用新 IP 自动重新生成配对二维码。',
             pairingCode,
             expiresAt,
             timestamp: payload.timestamp,
@@ -1669,5 +1685,7 @@ export class DashboardServer {
     for (const client of this.clients) client.end();
     this.clients.clear();
     this.server.close();
+    this.loopbackServer?.close();
+    this.loopbackServer = null;
   }
 }

@@ -1,3 +1,5 @@
+# [NOTE] 仅原 Linux/ECS Docker 容器编排使用；Windows 本机特供版部署不需要 Docker，
+#        请直接运行 feagle.cmd start（详见 docs/windows-local.md）。
 services:
   # ============================================================================
   # 1. FEAGLE WeChat Bridge (中枢核心服务：默认启动)

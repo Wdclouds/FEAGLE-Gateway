@@ -27,6 +27,7 @@ export class IdMap {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS entities (
         onebot_id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL,
