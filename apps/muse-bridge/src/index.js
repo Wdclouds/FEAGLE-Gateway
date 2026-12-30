@@ -39,8 +39,10 @@ const server = new MuseBridgeServer({
 
 relayClient = new MuseRelayClient({
   relayUrl,
-  e2eePskHex: ownerConfig.data.e2eePsk,
-  hmacKeyHex: ownerConfig.data.relayHmacKey,
+  relayApiKey: ownerConfig.data.relayApiKey,
+  getMusePublicKeyPem: () => ownerConfig.data.musePublicKeyPem,
+  localRsaPrivateKeyPem: ownerConfig.data.localRsaPrivateKeyPem,
+  localX25519PrivateKeyPem: ownerConfig.data.localX25519PrivateKeyPem,
   store,
   statusPath: relayStatusPath,
   onOutboxEnqueued: () => void server.flushOutbox(),

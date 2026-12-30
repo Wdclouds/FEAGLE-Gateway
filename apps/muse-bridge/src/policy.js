@@ -1,7 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { generateKeyHex, keyFingerprint } from './crypto.js';
+import {
+  detectPublicKeyType,
+  generateKeyHex,
+  generateRsaKeyPair,
+  generateX25519KeyPair,
+  keyFingerprint,
+} from './crypto.js';
 
 /**
  * 群聊绝对禁止的 Shell / 文件操作指令特征
@@ -45,6 +51,13 @@ export class OwnerConfigStore {
         const allowlist = Array.isArray(parsed.allowlist)
           ? parsed.allowlist.map(String)
           : (ownerUserId ? [ownerUserId] : []);
+        const rsa = (parsed.localRsaPublicKeyPem && parsed.localRsaPrivateKeyPem)
+          ? { publicKeyPem: parsed.localRsaPublicKeyPem, privateKeyPem: parsed.localRsaPrivateKeyPem }
+          : generateRsaKeyPair();
+        const x25519 = (parsed.localX25519PublicKeyPem && parsed.localX25519PrivateKeyPem)
+          ? { publicKeyPem: parsed.localX25519PublicKeyPem, privateKeyPem: parsed.localX25519PrivateKeyPem }
+          : generateX25519KeyPair();
+        const relayApiKey = parsed.relayApiKey || parsed.relayHmacKey || generateKeyHex(32);
         const data = {
           ownerUserId,
           ownerNickname: parsed.ownerNickname || '',
@@ -55,10 +68,19 @@ export class OwnerConfigStore {
           bindCode: parsed.bindCode || (ownerUserId ? '' : generateBindCode()),
           boundAt: parsed.boundAt || null,
           localApiToken: parsed.localApiToken || randomBytes(24).toString('base64url'),
-          e2eePsk: parsed.e2eePsk || generateKeyHex(32),
-          relayHmacKey: parsed.relayHmacKey || generateKeyHex(32),
+          relayApiKey,
+          localRsaPublicKeyPem: rsa.publicKeyPem,
+          localRsaPrivateKeyPem: rsa.privateKeyPem,
+          localX25519PublicKeyPem: x25519.publicKeyPem,
+          localX25519PrivateKeyPem: x25519.privateKeyPem,
+          musePublicKeyPem: parsed.musePublicKeyPem || '',
         };
-        if (!parsed.e2eePsk || !parsed.relayHmacKey || !Array.isArray(parsed.allowlist)) {
+        if (
+          !parsed.relayApiKey
+          || !parsed.localRsaPublicKeyPem
+          || !parsed.localX25519PublicKeyPem
+          || !Array.isArray(parsed.allowlist)
+        ) {
           this.save(data);
         }
         return data;
@@ -67,6 +89,8 @@ export class OwnerConfigStore {
       }
     }
     const envOwner = process.env.MUSE_OWNER_USER_ID ? String(process.env.MUSE_OWNER_USER_ID).trim() : '';
+    const rsa = generateRsaKeyPair();
+    const x25519 = generateX25519KeyPair();
     const fresh = {
       ownerUserId: envOwner,
       ownerNickname: '',
@@ -75,8 +99,12 @@ export class OwnerConfigStore {
       bindCode: envOwner ? '' : generateBindCode(),
       boundAt: envOwner ? new Date().toISOString() : null,
       localApiToken: randomBytes(24).toString('base64url'),
-      e2eePsk: generateKeyHex(32),
-      relayHmacKey: generateKeyHex(32),
+      relayApiKey: generateKeyHex(32),
+      localRsaPublicKeyPem: rsa.publicKeyPem,
+      localRsaPrivateKeyPem: rsa.privateKeyPem,
+      localX25519PublicKeyPem: x25519.publicKeyPem,
+      localX25519PrivateKeyPem: x25519.privateKeyPem,
+      musePublicKeyPem: '',
     };
     this.save(fresh);
     return fresh;
@@ -167,10 +195,23 @@ export class OwnerConfigStore {
     return { ok: true, allowlist: this.data.allowlist };
   }
 
+  setMusePublicKey(pemText) {
+    const clean = String(pemText || '').trim();
+    const keyType = detectPublicKeyType(clean); // validates PEM & type
+    if (keyType !== 'rsa' && keyType !== 'x25519') {
+      throw new Error(`Unsupported key type: ${keyType} (expected rsa or x25519)`);
+    }
+    this.data.musePublicKeyPem = clean;
+    this.save();
+    return { keyType, fingerprint: keyFingerprint(clean) };
+  }
+
   keyFingerprints() {
     return {
-      e2eePsk: keyFingerprint(this.data.e2eePsk),
-      relayHmacKey: keyFingerprint(this.data.relayHmacKey),
+      relayApiKey: keyFingerprint(this.data.relayApiKey),
+      localRsaPub: keyFingerprint(this.data.localRsaPublicKeyPem),
+      localX25519Pub: keyFingerprint(this.data.localX25519PublicKeyPem),
+      musePub: this.data.musePublicKeyPem ? keyFingerprint(this.data.musePublicKeyPem) : '--',
     };
   }
 

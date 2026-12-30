@@ -1,12 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, extname, basename, join } from 'node:path';
+import { dirname, extname, basename } from 'node:path';
 import {
-  decryptMediaBlob,
-  decryptPayload,
-  encryptMediaBlob,
-  encryptPayload,
+  decryptHybridPayload,
+  decryptMediaWithSessionKey,
+  encryptHybridPayload,
+  encryptMediaWithSessionKey,
   keyFingerprint,
-  signRelayRequest,
 } from './crypto.js';
 import { safeLog } from './redact.js';
 
@@ -23,8 +22,10 @@ function mimeFromExt(filePath) {
 export class MuseRelayClient {
   constructor({
     relayUrl,
-    e2eePskHex,
-    hmacKeyHex,
+    relayApiKey,
+    getMusePublicKeyPem,
+    localRsaPrivateKeyPem = '',
+    localX25519PrivateKeyPem = '',
     store,
     statusPath,
     onOutboxEnqueued = () => {},
@@ -33,8 +34,12 @@ export class MuseRelayClient {
     onAlert = null,
   }) {
     this.relayUrl = String(relayUrl || '').replace(/\/+$/, '');
-    this.e2eePskHex = String(e2eePskHex || '').trim();
-    this.hmacKeyHex = String(hmacKeyHex || '').trim();
+    this.relayApiKey = String(relayApiKey || '').trim();
+    this.getMusePublicKeyPem = typeof getMusePublicKeyPem === 'function'
+      ? getMusePublicKeyPem
+      : () => String(getMusePublicKeyPem || '');
+    this.localRsaPrivateKeyPem = String(localRsaPrivateKeyPem || '');
+    this.localX25519PrivateKeyPem = String(localX25519PrivateKeyPem || '');
     this.store = store;
     this.statusPath = statusPath;
     this.onOutboxEnqueued = onOutboxEnqueued;
@@ -48,6 +53,7 @@ export class MuseRelayClient {
     this.abortController = null;
     this.consecutiveFailures = 0;
     this.disconnectedAlertSent = false;
+    this.missingPubKeyLogged = false;
     this.state = {
       enabled: Boolean(this.relayUrl),
       relayUrl: this.relayUrl,
@@ -56,8 +62,8 @@ export class MuseRelayClient {
       lastPushOkAt: null,
       lastError: null,
       queueDepth: { inboxPending: 0, outboxPending: 0 },
-      e2eeFingerprint: keyFingerprint(this.e2eePskHex),
-      hmacFingerprint: keyFingerprint(this.hmacKeyHex),
+      relayApiKeyFingerprint: keyFingerprint(this.relayApiKey),
+      musePubKeyConfigured: Boolean(this.getMusePublicKeyPem()),
       updatedAt: new Date().toISOString(),
     };
   }
@@ -66,10 +72,11 @@ export class MuseRelayClient {
     if (!this.statusPath) return;
     try {
       mkdirSync(dirname(this.statusPath), { recursive: true });
+      this.state.musePubKeyConfigured = Boolean(this.getMusePublicKeyPem());
       this.state.updatedAt = new Date().toISOString();
       writeFileSync(this.statusPath, JSON.stringify(this.state, null, 2), 'utf8');
     } catch {
-      // ignore status write failure
+      // ignore
     }
   }
 
@@ -109,18 +116,11 @@ export class MuseRelayClient {
     }
   }
 
-  async signedFetch(method, pathWithQuery, bodyObj = null, { timeoutMs = 35_000, signal = null } = {}) {
+  async authedFetch(method, pathWithQuery, bodyObj = null, { timeoutMs = 35_000, signal = null } = {}) {
     const bodyBuffer = bodyObj !== null ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : Buffer.alloc(0);
-    const { timestamp, signature } = signRelayRequest({
-      hmacKeyHex: this.hmacKeyHex,
-      method,
-      pathWithQuery,
-      bodyBuffer,
-    });
     const headers = {
-      'X-Relay-Timestamp': timestamp,
+      Authorization: `Bearer ${this.relayApiKey}`,
       'X-Relay-Client': 'local',
-      'X-Relay-Signature': signature,
     };
     if (bodyObj !== null) {
       headers['Content-Type'] = 'application/json; charset=utf-8';
@@ -147,20 +147,18 @@ export class MuseRelayClient {
     return parsed;
   }
 
-  async checkHealth() {
-    const data = await this.signedFetch('GET', '/relay/health', null, { timeoutMs: 5000 });
-    if (data?.depth) {
-      this.state.queueDepth = {
-        inboxPending: data.depth.inboxPending || 0,
-        outboxPending: data.depth.outboxPending || 0,
-      };
-    }
-    this.markHealthy('poll');
-    return data;
-  }
-
   async pushInboxOnce() {
     if (this.pushing || !this.relayUrl) return 0;
+    const musePubPem = String(this.getMusePublicKeyPem() || '').trim();
+    if (!musePubPem) {
+      if (!this.missingPubKeyLogged) {
+        this.missingPubKeyLogged = true;
+        safeLog('WARN', 'Muse public key not configured yet; inbox events stay queued locally until set-pubkey.');
+      }
+      return 0;
+    }
+    this.missingPubKeyLogged = false;
+
     this.pushing = true;
     let pushedCount = 0;
     try {
@@ -183,22 +181,21 @@ export class MuseRelayClient {
           timestamp: Date.parse(evt.createdAt) || ts,
         };
 
-        const envelope = encryptPayload({
-          pskHex: this.e2eePskHex,
+        const { envelope, sessionKey } = encryptHybridPayload({
+          recipientPublicKeyPem: musePubPem,
           messageId,
           direction: 'inbox',
           timestamp: ts,
           plaintextObj: plaintext,
         });
 
-        // 加密图片附件（单文件 <= 10MB，超限明确报错并记录审计，不阻断队列）
         const mediaBlobs = [];
         for (const mp of evt.mediaPaths || []) {
           if (!existsSync(mp)) continue;
           const buf = readFileSync(mp);
           try {
-            const blob = encryptMediaBlob({
-              pskHex: this.e2eePskHex,
+            const blob = encryptMediaWithSessionKey({
+              sessionKey,
               messageId,
               direction: 'inbox',
               timestamp: ts,
@@ -216,7 +213,7 @@ export class MuseRelayClient {
           }
         }
 
-        await this.signedFetch('POST', '/relay/inbox/push', {
+        await this.authedFetch('POST', '/relay/inbox/push', {
           message_id: messageId,
           envelope,
           media_blobs: mediaBlobs,
@@ -237,7 +234,7 @@ export class MuseRelayClient {
   async pullOutboxOnce({ waitSec = this.longPollWaitSec } = {}) {
     if (!this.relayUrl) return 0;
     const pathWithQuery = `/relay/outbox/pull?wait=${waitSec}&limit=20`;
-    const data = await this.signedFetch('GET', pathWithQuery, null, {
+    const data = await this.authedFetch('GET', pathWithQuery, null, {
       timeoutMs: (waitSec + 10) * 1000,
       signal: this.abortController?.signal,
     });
@@ -249,8 +246,9 @@ export class MuseRelayClient {
     for (const item of items) {
       const relayMsgId = String(item.message_id || '');
       try {
-        const reply = decryptPayload({
-          pskHex: this.e2eePskHex,
+        const { payload: reply, sessionKey } = decryptHybridPayload({
+          rsaPrivateKeyPem: this.localRsaPrivateKeyPem,
+          x25519PrivateKeyPem: this.localX25519PrivateKeyPem,
           envelope: item.envelope,
           expectedDirection: 'outbox',
         });
@@ -258,8 +256,8 @@ export class MuseRelayClient {
         let imagePath = null;
         const blobs = Array.isArray(item.media_blobs) ? item.media_blobs : [];
         if (blobs.length > 0) {
-          const decoded = decryptMediaBlob({
-            pskHex: this.e2eePskHex,
+          const decoded = decryptMediaWithSessionKey({
+            sessionKey,
             blob: blobs[0],
             expectedDirection: 'outbox',
           });
@@ -291,7 +289,7 @@ export class MuseRelayClient {
     }
 
     if (ackIds.length > 0) {
-      await this.signedFetch('POST', '/relay/outbox/ack', { message_ids: ackIds });
+      await this.authedFetch('POST', '/relay/outbox/ack', { message_ids: ackIds });
     }
     return ackIds.length;
   }
@@ -308,7 +306,7 @@ export class MuseRelayClient {
     this.pushTimer.unref?.();
 
     void this.pollLoop();
-    safeLog('INFO', `Relay client started -> ${this.relayUrl} (e2ee_fp=${this.state.e2eeFingerprint}, hmac_fp=${this.state.hmacFingerprint})`);
+    safeLog('INFO', `Relay client started -> ${this.relayUrl} (api_key_fp=${this.state.relayApiKeyFingerprint})`);
   }
 
   async pollLoop() {

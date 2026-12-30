@@ -81,23 +81,44 @@ try {
       console.log(JSON.stringify(ownerConfig.data.pendingUnknowns || {}, null, 2));
       break;
     }
+    case 'set-pubkey': {
+      const arg = args[0];
+      if (!arg) {
+        console.error('用法: .\\feagle.cmd muse set-pubkey <Muse公钥文件路径>');
+        process.exitCode = 1;
+        break;
+      }
+      const { readFileSync, existsSync } = await import('node:fs');
+      const pem = existsSync(arg) ? readFileSync(arg, 'utf8') : arg;
+      const res = ownerConfig.setMusePublicKey(pem);
+      console.log(`已保存 Muse 公钥 (type=${res.keyType}, fp=${res.fingerprint})。请重启守护使之生效: .\\feagle.cmd daemon stop && .\\feagle.cmd daemon start`);
+      break;
+    }
+    case 'pubkey': {
+      console.log('=== 本机 RSA-2048 公钥 (可安全发给 Muse 用于加密回复) ===');
+      console.log(ownerConfig.data.localRsaPublicKeyPem.trim());
+      console.log('\n=== 本机 X25519 公钥 (可安全发给 Muse 用于加密回复) ===');
+      console.log(ownerConfig.data.localX25519PublicKeyPem.trim());
+      break;
+    }
     case 'keys': {
       const fps = ownerConfig.keyFingerprints();
-      console.log('=== Muse E2EE & Relay Key Fingerprints (SHA-256 前 8 位) ===');
-      console.log(`  E2EE PSK 指纹:       ${fps.e2eePsk}`);
-      console.log(`  Relay HMAC Key 指纹: ${fps.relayHmacKey}`);
+      console.log('=== Muse Relay API Key & 公钥指纹 (SHA-256 前 8 位) ===');
+      console.log(`  RELAY_API_KEY 指纹:   ${fps.relayApiKey}`);
+      console.log(`  本机 RSA 公钥指纹:    ${fps.localRsaPub}`);
+      console.log(`  本机 X25519 公钥指纹: ${fps.localX25519Pub}`);
+      console.log(`  Muse 公钥指纹:        ${fps.musePub}`);
       if (args.includes('--show-secrets')) {
-        console.log('\n[注意] 以下密钥仅在本机终端显示，严禁粘贴进公开聊天或提交到 Git：');
-        console.log(`  MUSE_E2EE_PSK=${ownerConfig.data.e2eePsk}`);
-        console.log(`  RELAY_HMAC_KEY=${ownerConfig.data.relayHmacKey}`);
+        console.log('\n[注意] 以下仅包含一把中转 API Key（填入 Muse 保险库连接器），严禁发进聊天或 Git：');
+        console.log(`  RELAY_API_KEY=${ownerConfig.data.relayApiKey}`);
       } else {
-        console.log('\n如需查看明文密钥以便通过安全通道配置到 Muse/中转端，请运行:');
+        console.log('\n如需查看明文 RELAY_API_KEY 填入 Muse 安全保险库，请运行:');
         console.log('  .\\feagle.cmd muse keys --show-secrets');
       }
       break;
     }
     default:
-      console.log('用法: .\\feagle.cmd muse <status|bind [--reset]|allow <id>|unknowns|keys [--show-secrets]|inbox|reply <chatId> <text>>');
+      console.log('用法: .\\feagle.cmd muse <status|bind [--reset]|allow <id>|unknowns|keys [--show-secrets]|pubkey|set-pubkey <pem文件>|inbox|reply <chatId> <text>>');
   }
 } finally {
   store.close();

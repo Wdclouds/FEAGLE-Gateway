@@ -1,89 +1,141 @@
 import {
+  constants,
   createCipheriv,
   createDecipheriv,
   createHash,
-  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  hkdfSync,
+  privateDecrypt,
+  publicEncrypt,
   randomBytes,
-  timingSafeEqual,
 } from 'node:crypto';
 
 export const MAX_MEDIA_BLOB_BYTES = 10 * 1024 * 1024; // 10MB 单文件上限
 export const REPLAY_WINDOW_MS = 5 * 60 * 1000; // 5 分钟防重放窗口
+export const ALG_RSA_HYBRID = 'rsa-oaep-sha256+aes-256-gcm';
+export const ALG_X25519_HYBRID = 'x25519-hkdf-sha256+aes-256-gcm';
+const X25519_HKDF_INFO = Buffer.from('feagle-muse-e2ee-v2', 'utf8');
 
 export function generateKeyHex(bytes = 32) {
   return randomBytes(bytes).toString('hex');
 }
 
-/**
- * 返回密钥 SHA-256 指纹前 8 位（仅用于 doctor / 运维核对，绝不暴露密钥本身）
- */
-export function keyFingerprint(keyHex) {
-  if (!keyHex) return '--';
-  return createHash('sha256').update(Buffer.from(String(keyHex), 'hex')).digest('hex').slice(0, 8);
+export function keyFingerprint(keyStr) {
+  if (!keyStr) return '--';
+  return createHash('sha256').update(String(keyStr), 'utf8').digest('hex').slice(0, 8);
 }
 
-export function sha256Hex(data) {
-  return createHash('sha256').update(data || Buffer.alloc(0)).digest('hex');
+export function generateRsaKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+export function generateX25519KeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+export function detectPublicKeyType(publicKeyPem) {
+  const keyObj = createPublicKey(String(publicKeyPem || '').trim());
+  return keyObj.asymmetricKeyType; // 'rsa' | 'x25519'
 }
 
 /**
- * AES-256-GCM 载荷加密：
- * - 每条消息独立 12 字节随机 nonce
- * - AAD 绑定 message_id + direction + timestamp
+ * 混合端到端加密 (v2)：
+ * - 若对端公钥为 RSA：随机生成 32B 会话密钥，RSA-OAEP-SHA256 加密会话密钥，AES-256-GCM 加密载荷
+ * - 若对端公钥为 X25519：生成临时 X25519 密钥对做 ECDH，HKDF-SHA256(salt=nonce, info='feagle-muse-e2ee-v2') 派生 32B 会话密钥，AES-256-GCM 加密载荷
+ * - AAD 绑定 `${message_id}|${direction}|${ts}`，防重放与防方向篡改
+ * - 返回 { envelope, sessionKey }，同一条消息的媒体 blob 可复用 sessionKey（各自独立 nonce）
  */
-export function encryptPayload({
-  pskHex,
+export function encryptHybridPayload({
+  recipientPublicKeyPem,
   messageId,
   direction,
   timestamp = Date.now(),
   plaintextObj,
 }) {
-  const key = Buffer.from(String(pskHex || ''), 'hex');
-  if (key.length !== 32) {
-    throw new Error('E2EE PSK must be 32 bytes (64 hex chars)');
-  }
   const msgId = String(messageId || '').trim();
   const dir = String(direction || '').trim();
   if (!msgId || !['inbox', 'outbox'].includes(dir)) {
-    throw new Error('Invalid messageId or direction for E2EE encryption');
+    throw new Error('Invalid messageId or direction');
   }
   const ts = Number(timestamp);
+  const pubKeyObj = createPublicKey(String(recipientPublicKeyPem || '').trim());
+  const keyType = pubKeyObj.asymmetricKeyType;
   const nonce = randomBytes(12);
   const aad = Buffer.from(`${msgId}|${dir}|${ts}`, 'utf8');
   const plaintext = Buffer.from(JSON.stringify(plaintextObj), 'utf8');
 
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  let sessionKey;
+  let alg;
+  let keyMaterialFields;
+
+  if (keyType === 'rsa') {
+    sessionKey = randomBytes(32);
+    const wrapped = publicEncrypt(
+      { key: pubKeyObj, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      sessionKey,
+    );
+    alg = ALG_RSA_HYBRID;
+    keyMaterialFields = { encrypted_key: wrapped.toString('base64') };
+  } else if (keyType === 'x25519') {
+    const eph = generateKeyPairSync('x25519');
+    const sharedSecret = diffieHellman({
+      privateKey: eph.privateKey,
+      publicKey: pubKeyObj,
+    });
+    sessionKey = Buffer.from(hkdfSync('sha256', sharedSecret, nonce, X25519_HKDF_INFO, 32));
+    const ephPubDer = eph.publicKey.export({ type: 'spki', format: 'der' });
+    alg = ALG_X25519_HYBRID;
+    keyMaterialFields = { ephemeral_pub: ephPubDer.toString('base64') };
+  } else {
+    throw new Error(`Unsupported recipient public key type: ${keyType} (expected rsa or x25519)`);
+  }
+
+  const cipher = createCipheriv('aes-256-gcm', sessionKey, nonce);
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
 
   return {
-    v: 1,
-    message_id: msgId,
-    direction: dir,
-    ts,
-    nonce: nonce.toString('base64'),
-    ciphertext: ciphertext.toString('base64'),
-    tag: tag.toString('base64'),
+    sessionKey,
+    envelope: {
+      v: 2,
+      alg,
+      message_id: msgId,
+      direction: dir,
+      ts,
+      ...keyMaterialFields,
+      nonce: nonce.toString('base64'),
+      ciphertext: ciphertext.toString('base64'),
+      tag: tag.toString('base64'),
+    },
   };
 }
 
 /**
- * AES-256-GCM 载荷解密并校验防重放窗口（默认 5 分钟）与 AAD
+ * 混合端到端解密 (v2)：自动按 envelope.alg 选用本端 RSA 或 X25519 私钥解出会话密钥并解密 AES-256-GCM
  */
-export function decryptPayload({
-  pskHex,
+export function decryptHybridPayload({
+  rsaPrivateKeyPem = '',
+  x25519PrivateKeyPem = '',
   envelope,
   expectedDirection,
   now = Date.now(),
   maxSkewMs = REPLAY_WINDOW_MS,
 }) {
-  const key = Buffer.from(String(pskHex || ''), 'hex');
-  if (key.length !== 32) {
-    throw new Error('E2EE PSK must be 32 bytes (64 hex chars)');
-  }
-  if (!envelope || envelope.v !== 1) {
-    throw new Error('Unsupported E2EE envelope version');
+  if (!envelope || envelope.v !== 2) {
+    throw new Error('Expected v2 hybrid E2EE envelope');
   }
   const msgId = String(envelope.message_id || '');
   const dir = String(envelope.direction || '');
@@ -100,18 +152,43 @@ export function decryptPayload({
   const tag = Buffer.from(String(envelope.tag || ''), 'base64');
   const aad = Buffer.from(`${msgId}|${dir}|${ts}`, 'utf8');
 
-  const decipher = createDecipheriv('aes-256-gcm', key, nonce);
+  let sessionKey;
+  if (envelope.alg === ALG_RSA_HYBRID) {
+    if (!rsaPrivateKeyPem) throw new Error('Local RSA private key not configured');
+    const privKeyObj = createPrivateKey(rsaPrivateKeyPem);
+    sessionKey = privateDecrypt(
+      { key: privKeyObj, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      Buffer.from(String(envelope.encrypted_key || ''), 'base64'),
+    );
+  } else if (envelope.alg === ALG_X25519_HYBRID) {
+    if (!x25519PrivateKeyPem) throw new Error('Local X25519 private key not configured');
+    const privKeyObj = createPrivateKey(x25519PrivateKeyPem);
+    const ephPubObj = createPublicKey({
+      key: Buffer.from(String(envelope.ephemeral_pub || ''), 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+    const sharedSecret = diffieHellman({ privateKey: privKeyObj, publicKey: ephPubObj });
+    sessionKey = Buffer.from(hkdfSync('sha256', sharedSecret, nonce, X25519_HKDF_INFO, 32));
+  } else {
+    throw new Error(`Unsupported hybrid algorithm: ${envelope.alg}`);
+  }
+
+  const decipher = createDecipheriv('aes-256-gcm', sessionKey, nonce);
   decipher.setAAD(aad);
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return JSON.parse(plaintext.toString('utf8'));
+  return {
+    sessionKey,
+    payload: JSON.parse(plaintext.toString('utf8')),
+  };
 }
 
 /**
- * 媒体二进制文件 AES-256-GCM 加密（单文件硬上限 10MB）
+ * 使用同一条消息的 32B sessionKey 加密媒体文件（独立 12B nonce，硬上限 10MB）
  */
-export function encryptMediaBlob({
-  pskHex,
+export function encryptMediaWithSessionKey({
+  sessionKey,
   messageId,
   direction,
   timestamp = Date.now(),
@@ -127,19 +204,15 @@ export function encryptMediaBlob({
     err.code = 'MEDIA_TOO_LARGE';
     throw err;
   }
-  const key = Buffer.from(String(pskHex || ''), 'hex');
-  if (key.length !== 32) {
-    throw new Error('E2EE PSK must be 32 bytes (64 hex chars)');
-  }
   const nonce = randomBytes(12);
   const aad = Buffer.from(`${messageId}|${direction}|media|${timestamp}`, 'utf8');
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  const cipher = createCipheriv('aes-256-gcm', sessionKey, nonce);
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(buffer), cipher.final()]);
   const tag = cipher.getAuthTag();
 
   return {
-    v: 1,
+    v: 2,
     message_id: String(messageId),
     direction: String(direction),
     ts: Number(timestamp),
@@ -152,17 +225,13 @@ export function encryptMediaBlob({
   };
 }
 
-export function decryptMediaBlob({
-  pskHex,
+export function decryptMediaWithSessionKey({
+  sessionKey,
   blob,
   expectedDirection,
   now = Date.now(),
   maxSkewMs = REPLAY_WINDOW_MS,
 }) {
-  const key = Buffer.from(String(pskHex || ''), 'hex');
-  if (key.length !== 32) {
-    throw new Error('E2EE PSK must be 32 bytes (64 hex chars)');
-  }
   if (expectedDirection && blob.direction !== expectedDirection) {
     throw new Error(`Media direction mismatch: ${blob.direction}`);
   }
@@ -175,7 +244,7 @@ export function decryptMediaBlob({
   const tag = Buffer.from(String(blob.tag || ''), 'base64');
   const aad = Buffer.from(`${blob.message_id}|${blob.direction}|media|${ts}`, 'utf8');
 
-  const decipher = createDecipheriv('aes-256-gcm', key, nonce);
+  const decipher = createDecipheriv('aes-256-gcm', sessionKey, nonce);
   decipher.setAAD(aad);
   decipher.setAuthTag(tag);
   const buffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
@@ -189,55 +258,4 @@ export function decryptMediaBlob({
     mimeType: blob.mime_type || 'application/octet-stream',
     filename: blob.filename || 'media.bin',
   };
-}
-
-/**
- * 中转请求 HMAC-SHA256 签名：METHOD + \n + PATH_AND_QUERY + \n + TIMESTAMP + \n + SHA256_HEX(body)
- */
-export function signRelayRequest({
-  hmacKeyHex,
-  method,
-  pathWithQuery,
-  timestamp = Date.now(),
-  bodyBuffer = Buffer.alloc(0),
-}) {
-  const key = Buffer.from(String(hmacKeyHex || ''), 'hex');
-  if (key.length !== 32) {
-    throw new Error('Relay HMAC key must be 32 bytes (64 hex chars)');
-  }
-  const canonical = `${String(method).toUpperCase()}\n${pathWithQuery}\n${timestamp}\n${sha256Hex(bodyBuffer)}`;
-  const signature = createHmac('sha256', key).update(canonical).digest('hex');
-  return {
-    timestamp: String(timestamp),
-    signature,
-  };
-}
-
-export function verifyRelayRequest({
-  hmacKeyHex,
-  method,
-  pathWithQuery,
-  timestampHeader,
-  signatureHeader,
-  bodyBuffer = Buffer.alloc(0),
-  now = Date.now(),
-  maxSkewMs = REPLAY_WINDOW_MS,
-}) {
-  const ts = Number(timestampHeader);
-  if (!Number.isFinite(ts) || Math.abs(now - ts) > maxSkewMs) {
-    return { ok: false, reason: 'timestamp_expired' };
-  }
-  const expected = signRelayRequest({
-    hmacKeyHex,
-    method,
-    pathWithQuery,
-    timestamp: ts,
-    bodyBuffer,
-  }).signature;
-  const actualBuf = Buffer.from(String(signatureHeader || '').trim(), 'utf8');
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-    return { ok: false, reason: 'invalid_signature' };
-  }
-  return { ok: true };
 }

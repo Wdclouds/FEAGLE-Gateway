@@ -3,7 +3,7 @@ import { execSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runSystemDiagnosis } from '../../apps/bridge/src/doctor.js';
-import { keyFingerprint, signRelayRequest } from '../../apps/muse-bridge/src/crypto.js';
+import { keyFingerprint } from '../../apps/muse-bridge/src/crypto.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -156,15 +156,16 @@ async function main() {
     console.log('');
 
     // 6. Muse 加密中转健康检查
-    console.log('\x1b[1m[6] Muse 加密中转健康检查 (Scheme B 零知识密文中转):\x1b[0m');
+    console.log('\x1b[1m[6] Muse 加密中转健康检查 (单 API Key + 非对称混合 E2EE):\x1b[0m');
     const relayUrl = String(process.env.MUSE_RELAY_URL || '').trim().replace(/\/+$/, '');
     let secretsObj = null;
     if (existsSync(MUSE_SECRETS_FILE)) {
       try { secretsObj = JSON.parse(readFileSync(MUSE_SECRETS_FILE, 'utf8')); } catch {}
     }
-    const e2eeFp = secretsObj?.e2eePsk ? keyFingerprint(secretsObj.e2eePsk) : '--';
-    const hmacFp = secretsObj?.relayHmacKey ? keyFingerprint(secretsObj.relayHmacKey) : '--';
-    console.log(`  - 密钥指纹 (前 8 位): E2EE_PSK=${e2eeFp} | RELAY_HMAC=${hmacFp}`);
+    const relayApiKey = secretsObj?.relayApiKey || secretsObj?.relayHmacKey || '';
+    const apiKeyFp = relayApiKey ? keyFingerprint(relayApiKey) : '--';
+    const musePubFp = secretsObj?.musePublicKeyPem ? keyFingerprint(secretsObj.musePublicKeyPem) : '未配置(等待Muse公钥)';
+    console.log(`  - 密钥指纹 (前 8 位): RELAY_API_KEY=${apiKeyFp} | MUSE_PUBKEY=${musePubFp}`);
 
     let relayHealthy = true;
     if (!relayUrl) {
@@ -175,16 +176,10 @@ async function main() {
         try { localStatus = JSON.parse(readFileSync(RELAY_STATUS_FILE, 'utf8')); } catch {}
       }
       try {
-        const pathWithQuery = '/relay/health';
-        const sig = secretsObj?.relayHmacKey
-          ? signRelayRequest({ hmacKeyHex: secretsObj.relayHmacKey, method: 'GET', pathWithQuery })
-          : null;
-        const headers = sig ? {
-          'X-Relay-Timestamp': sig.timestamp,
-          'X-Relay-Client': 'local',
-          'X-Relay-Signature': sig.signature,
-        } : {};
-        const res = await fetch(`${relayUrl}${pathWithQuery}`, {
+        const headers = relayApiKey
+          ? { Authorization: `Bearer ${relayApiKey}`, 'X-Relay-Client': 'local' }
+          : {};
+        const res = await fetch(`${relayUrl}/relay/health`, {
           headers,
           signal: AbortSignal.timeout(4000),
         });

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { keyFingerprint, verifyHmacRequest } from './hmac.js';
+import { keyFingerprint, verifyApiKeyRequest } from './hmac.js';
 
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB 单文件上限
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024; // 允许 10MB 密文 base64 膨胀（~13.4MB + JSON 开销）
@@ -15,16 +15,18 @@ function logAccess({ direction, bytes, auth }) {
 export class MuseRelayServer {
   constructor({
     store,
+    apiKey,
     hmacKeyHex,
     host = '127.0.0.1',
     port = 6200,
     startedAt = Date.now(),
   }) {
-    if (!hmacKeyHex || Buffer.from(String(hmacKeyHex), 'hex').length !== 32) {
-      throw new Error('RELAY_HMAC_KEY must be a 32-byte (64-char) hex string');
+    const resolvedKey = String(apiKey || hmacKeyHex || '').trim();
+    if (resolvedKey.length < 32) {
+      throw new Error('RELAY_API_KEY must be at least 32 characters');
     }
     this.store = store;
-    this.hmacKeyHex = String(hmacKeyHex).trim();
+    this.apiKey = resolvedKey;
     this.host = host;
     this.port = port;
     this.startedAt = startedAt;
@@ -44,7 +46,7 @@ export class MuseRelayServer {
       this.server.listen(this.port, this.host, () => {
         this.server.off('error', reject);
         const addr = this.server.address();
-        console.log(`[MuseRelay] listening on http://${this.host}:${addr.port} (hmac_fp=${keyFingerprint(this.hmacKeyHex)})`);
+        console.log(`[MuseRelay] listening on http://${this.host}:${addr.port} (api_key_fp=${keyFingerprint(this.apiKey)})`);
         resolve(addr);
       });
     });
@@ -117,13 +119,10 @@ export class MuseRelayServer {
       return json(err.statusCode || 413, { ok: false, error: 'payload_too_large' });
     }
 
-    const auth = verifyHmacRequest({
-      hmacKeyHex: this.hmacKeyHex,
-      method: req.method,
-      pathWithQuery,
-      timestampHeader: req.headers['x-relay-timestamp'],
-      signatureHeader: req.headers['x-relay-signature'],
-      bodyBuffer: rawBody,
+    const auth = verifyApiKeyRequest({
+      expectedApiKey: this.apiKey,
+      authHeader: req.headers.authorization,
+      xRelayKeyHeader: req.headers['x-relay-key'],
     });
 
     logAccess({
@@ -136,7 +135,22 @@ export class MuseRelayServer {
       return json(401, { ok: false, error: auth.reason });
     }
 
-    const clientRole = String(req.headers['x-relay-client'] || '').toLowerCase();
+    let clientRole = String(req.headers['x-relay-client'] || '').toLowerCase();
+    if (clientRole !== 'local' && clientRole !== 'muse') {
+      if (
+        url.pathname === '/relay/inbox/pull'
+        || url.pathname === '/relay/inbox/ack'
+        || url.pathname === '/relay/outbox/push'
+      ) {
+        clientRole = 'muse';
+      } else if (
+        url.pathname === '/relay/inbox/push'
+        || url.pathname === '/relay/outbox/pull'
+        || url.pathname === '/relay/outbox/ack'
+      ) {
+        clientRole = 'local';
+      }
+    }
     if (clientRole === 'local' || clientRole === 'muse') {
       this.store.touchHeartbeat(clientRole);
     }
@@ -147,8 +161,9 @@ export class MuseRelayServer {
       return json(200, {
         ok: true,
         service: 'feagle-muse-relay',
+        auth_mode: 'bearer_api_key',
         uptime_s: Math.round((Date.now() - this.startedAt) / 1000),
-        hmac_fingerprint: keyFingerprint(this.hmacKeyHex),
+        api_key_fingerprint: keyFingerprint(this.apiKey),
         ...h,
       });
     }
